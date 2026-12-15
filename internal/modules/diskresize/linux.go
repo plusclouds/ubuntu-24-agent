@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -25,11 +26,14 @@ type linuxResizer struct {
 	// a partition rather than a whole disk. Overridable in tests; defaults
 	// to a sysfs check.
 	isPartition func(devName string) bool
+	// isLVM reports whether a device path (e.g. /dev/mapper/vg-root) is an
+	// LVM logical volume. Overridable in tests; defaults to a sysfs check.
+	isLVM func(device string) bool
 }
 
 // New returns a Resizer backed by growpart/resize2fs/xfs_growfs.
 func New(runner CommandRunner, logger *zap.Logger) Resizer {
-	return &linuxResizer{runner: runner, logger: logger, isPartition: isPartitionSysfs}
+	return &linuxResizer{runner: runner, logger: logger, isPartition: isPartitionSysfs, isLVM: isLVMDevice}
 }
 
 var (
@@ -55,6 +59,21 @@ func parseDevice(name string) (base, num string, ok bool) {
 func isPartitionSysfs(devName string) bool {
 	_, err := os.Stat("/sys/class/block/" + devName + "/partition")
 	return err == nil
+}
+
+// isLVMDevice reports whether device (e.g. /dev/mapper/vg-root, /dev/vg/root
+// or /dev/dm-0) is an LVM logical volume, by checking the device-mapper UUID
+// in sysfs for the "LVM-" prefix.
+func isLVMDevice(device string) bool {
+	resolved, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile("/sys/class/block/" + filepath.Base(resolved) + "/dm/uuid")
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(data)), "LVM-")
 }
 
 // Resize resolves target to its underlying device/filesystem via gopsutil,
@@ -108,7 +127,11 @@ func (r *linuxResizer) Resize(ctx context.Context, target string) (*Result, erro
 // calls — so it can be exercised in tests with a fake CommandRunner.
 func (r *linuxResizer) grow(ctx context.Context, device, fstype, target string) error {
 	devName := strings.TrimPrefix(device, "/dev/")
-	if r.isPartition(devName) {
+	if r.isLVM != nil && r.isLVM(device) {
+		if err := r.growLVM(ctx, device); err != nil {
+			return err
+		}
+	} else if r.isPartition(devName) {
 		base, num, ok := parseDevice(devName)
 		if !ok {
 			return fmt.Errorf("could not parse partition device %q", device)
@@ -133,6 +156,54 @@ func (r *linuxResizer) grow(ctx context.Context, device, fstype, target string) 
 	return nil
 }
 
+// growLVM extends a logical volume into all free space in its volume group,
+// first growing each backing physical volume (partition via growpart, then
+// pvresize) so space added to the underlying disk becomes visible to LVM.
+// The filesystem itself is grown afterwards by grow().
+func (r *linuxResizer) growLVM(ctx context.Context, lv string) error {
+	stdout, stderr, err := r.runner.Execute(ctx, "lvs", "--noheadings", "-o", "vg_name", lv)
+	if err != nil {
+		return fmt.Errorf("lvs %s: %w (stderr: %s)", lv, err, stderr)
+	}
+	vg := strings.TrimSpace(stdout)
+	if vg == "" {
+		return fmt.Errorf("could not determine volume group of %s", lv)
+	}
+
+	stdout, stderr, err = r.runner.Execute(ctx, "pvs", "--noheadings", "-o", "pv_name", "-S", "vg_name="+vg)
+	if err != nil {
+		return fmt.Errorf("pvs for volume group %s: %w (stderr: %s)", vg, err, stderr)
+	}
+	pvs := strings.Fields(stdout)
+	if len(pvs) == 0 {
+		return fmt.Errorf("no physical volumes found for volume group %s", vg)
+	}
+
+	for _, pv := range pvs {
+		pvName := strings.TrimPrefix(pv, "/dev/")
+		if strings.HasPrefix(pvName, "mapper/") || strings.HasPrefix(pvName, "dm-") {
+			return fmt.Errorf("physical volume %s is a device-mapper device (LUKS/multipath); not supported", pv)
+		}
+		if r.isPartition(pvName) {
+			base, num, ok := parseDevice(pvName)
+			if !ok {
+				return fmt.Errorf("could not parse partition device %q", pv)
+			}
+			if err := r.runOrInstall(ctx, "growpart", "cloud-guest-utils", "cloud-utils-growpart", "/dev/"+base, num); err != nil {
+				return fmt.Errorf("growing partition of %s: %w", pv, err)
+			}
+		}
+		if err := r.runOrInstall(ctx, "pvresize", "lvm2", "lvm2", pv); err != nil {
+			return fmt.Errorf("pvresize %s: %w", pv, err)
+		}
+	}
+
+	if err := r.runOrInstall(ctx, "lvextend", "lvm2", "lvm2", "-l", "+100%FREE", lv); err != nil {
+		return fmt.Errorf("lvextend %s: %w", lv, err)
+	}
+	return nil
+}
+
 // runOrInstall runs tool with args, and if the binary isn't found, attempts
 // to install it via whichever package manager is present (apt, then dnf,
 // then yum), then retries once.
@@ -141,7 +212,7 @@ func (r *linuxResizer) runOrInstall(ctx context.Context, tool, aptPkg, rhelPkg s
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(strings.ToUpper(stdout+stderr), "NOCHANGE") {
+	if isNoChange(stdout + stderr) {
 		r.logger.Info("resize: no change needed", zap.String("tool", tool))
 		return nil
 	}
@@ -158,7 +229,7 @@ func (r *linuxResizer) runOrInstall(ctx context.Context, tool, aptPkg, rhelPkg s
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(strings.ToUpper(stdout+stderr), "NOCHANGE") {
+	if isNoChange(stdout + stderr) {
 		return nil
 	}
 	return fmt.Errorf("%s still failing after install: %w", tool, err)
@@ -191,4 +262,11 @@ func (r *linuxResizer) installPackage(ctx context.Context, aptPkg, rhelPkg strin
 		return lastErr
 	}
 	return fmt.Errorf("no supported package manager found (tried apt-get, dnf, yum)")
+}
+
+// isNoChange recognises "nothing to do" output from growpart (NOCHANGE) and
+// lvextend ("matches existing size"), which exit non-zero but are not errors.
+func isNoChange(out string) bool {
+	up := strings.ToUpper(out)
+	return strings.Contains(up, "NOCHANGE") || strings.Contains(up, "MATCHES EXISTING SIZE")
 }

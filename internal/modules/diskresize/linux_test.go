@@ -82,6 +82,7 @@ func newTestResizer(runner CommandRunner, isPart bool) *linuxResizer {
 		runner:      runner,
 		logger:      zap.NewNop(),
 		isPartition: func(string) bool { return isPart },
+		isLVM:       func(string) bool { return false },
 	}
 }
 
@@ -202,3 +203,97 @@ func errExit(code int) error {
 type exitError struct{ code int }
 
 func (e *exitError) Error() string { return "exit status" }
+
+func newLVMResizer(runner CommandRunner) *linuxResizer {
+	r := newTestResizer(runner, true)
+	r.isLVM = func(string) bool { return true }
+	return r
+}
+
+func TestGrow_LVM_Ext4_GrowsPartitionPVLVThenFS(t *testing.T) {
+	fr := newFakeRunner().
+		on("lvs", response{stdout: "  vg0\n"}).
+		on("pvs", response{stdout: "  /dev/vda3\n"})
+	r := newLVMResizer(fr)
+
+	if err := r.grow(context.Background(), "/dev/mapper/vg0-root", "ext4", "/"); err != nil {
+		t.Fatalf("grow() error: %v", err)
+	}
+	want := []string{"lvs", "pvs", "growpart", "pvresize", "lvextend", "resize2fs"}
+	if len(fr.calls) != len(want) {
+		t.Fatalf("calls: got %+v, want commands %v", fr.calls, want)
+	}
+	for i, w := range want {
+		if fr.calls[i].command != w {
+			t.Errorf("call %d: got %s, want %s", i, fr.calls[i].command, w)
+		}
+	}
+	if got := fr.calls[2].args; len(got) != 2 || got[0] != "/dev/vda" || got[1] != "3" {
+		t.Errorf("growpart args: %v", got)
+	}
+	if got := fr.calls[3].args; len(got) != 1 || got[0] != "/dev/vda3" {
+		t.Errorf("pvresize args: %v", got)
+	}
+	if got := fr.calls[4].args; len(got) != 3 || got[1] != "+100%FREE" || got[2] != "/dev/mapper/vg0-root" {
+		t.Errorf("lvextend args: %v", got)
+	}
+	if got := fr.calls[5].args; len(got) != 1 || got[0] != "/dev/mapper/vg0-root" {
+		t.Errorf("resize2fs args: %v", got)
+	}
+}
+
+func TestGrow_LVM_XFS_UsesMountpoint(t *testing.T) {
+	fr := newFakeRunner().
+		on("lvs", response{stdout: "vg0"}).
+		on("pvs", response{stdout: "/dev/vda3"})
+	r := newLVMResizer(fr)
+
+	if err := r.grow(context.Background(), "/dev/mapper/vg0-root", "xfs", "/"); err != nil {
+		t.Fatalf("grow() error: %v", err)
+	}
+	last := fr.calls[len(fr.calls)-1]
+	if last.command != "xfs_growfs" || len(last.args) != 1 || last.args[0] != "/" {
+		t.Errorf("last call: %+v", last)
+	}
+}
+
+func TestGrow_LVM_WholeDiskPV_SkipsGrowpart(t *testing.T) {
+	fr := newFakeRunner().
+		on("lvs", response{stdout: "vg0"}).
+		on("pvs", response{stdout: "/dev/vdb"})
+	r := newLVMResizer(fr)
+	r.isPartition = func(string) bool { return false }
+
+	if err := r.grow(context.Background(), "/dev/mapper/vg0-data", "ext4", "/data"); err != nil {
+		t.Fatalf("grow() error: %v", err)
+	}
+	for _, c := range fr.calls {
+		if c.command == "growpart" {
+			t.Errorf("growpart must not run for whole-disk PV")
+		}
+	}
+}
+
+func TestGrow_LVM_NoFreeSpace_TreatedAsSuccess(t *testing.T) {
+	fr := newFakeRunner().
+		on("lvs", response{stdout: "vg0"}).
+		on("pvs", response{stdout: "/dev/vda3"}).
+		on("growpart", response{stdout: "NOCHANGE: partition 3 is size 1, it cannot be grown", err: errExit(1)}).
+		on("lvextend", response{stderr: "New size (100 extents) matches existing size (100 extents).", err: errExit(5)})
+	r := newLVMResizer(fr)
+
+	if err := r.grow(context.Background(), "/dev/mapper/vg0-root", "ext4", "/"); err != nil {
+		t.Fatalf("grow() error: %v", err)
+	}
+}
+
+func TestGrow_LVM_LUKSPhysicalVolume_ReturnsError(t *testing.T) {
+	fr := newFakeRunner().
+		on("lvs", response{stdout: "vg0"}).
+		on("pvs", response{stdout: "/dev/mapper/cryptlvm"})
+	r := newLVMResizer(fr)
+
+	if err := r.grow(context.Background(), "/dev/mapper/vg0-root", "ext4", "/"); err == nil {
+		t.Fatal("expected error for device-mapper PV")
+	}
+}
