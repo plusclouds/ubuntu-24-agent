@@ -26,6 +26,7 @@ import (
 	"github.com/plusclouds/ubuntu-agent/internal/modules/services"
 	"github.com/plusclouds/ubuntu-agent/internal/modules/sshkeys"
 	"github.com/plusclouds/ubuntu-agent/internal/modules/system"
+	"github.com/plusclouds/ubuntu-agent/internal/platform"
 	"github.com/plusclouds/ubuntu-agent/internal/protocol"
 	"github.com/plusclouds/ubuntu-agent/internal/publisher"
 	"github.com/plusclouds/ubuntu-agent/pkg/isoconfig"
@@ -295,6 +296,9 @@ func (d *Dispatcher) run(ctx context.Context, op string, p params) (any, error) 
 
 	// ---- system.update ------------------------------------------------
 	case "system.update":
+		if platform.IsTrueNAS() {
+			return nil, fmt.Errorf("system.update is not supported on TrueNAS; the system image is managed by the TrueNAS update mechanism")
+		}
 		distro, err := detectDebianDistro()
 		if err != nil {
 			return nil, fmt.Errorf("could not detect OS: %w", err)
