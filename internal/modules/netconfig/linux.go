@@ -26,11 +26,6 @@ type linuxConfigurer struct {
 	dir    string // overridable in tests
 }
 
-// New returns a Configurer backed by netplan.
-func New(runner CommandRunner, logger *zap.Logger) Configurer {
-	return &linuxConfigurer{runner: runner, logger: logger, dir: netplanDir}
-}
-
 // netplan YAML structure (v2). Fields use slices (never maps with >1 entry)
 // so rendering is deterministic across calls — required for the
 // diff-before-write idempotency check below.
