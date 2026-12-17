@@ -161,3 +161,81 @@ func TestNetplanFilePath_SanitizesMAC(t *testing.T) {
 		t.Errorf("netplanFilePath() = %q, want %q", got, want)
 	}
 }
+
+func TestConfigure_EmptyIPList_LeavesAdapterAlone(t *testing.T) {
+	dir := t.TempDir()
+	fr := &fakeRunner{}
+	c := newTestConfigurer(dir, fr)
+
+	nic := publicNIC()
+	nic.IPList.Data = nil
+
+	result, err := c.Configure(context.Background(), nic)
+	if err != nil {
+		t.Fatalf("Configure() error: %v", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Errorf("expected no commands, got %v", fr.calls)
+	}
+	if !strings.Contains(result.Message, "no addresses in metadata") {
+		t.Errorf("Message = %q", result.Message)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Errorf("expected no netplan file, found %d", len(entries))
+	}
+}
+
+func TestConfigure_EmptyIPList_RemovesAddresslessFileFromEarlierRun(t *testing.T) {
+	dir := t.TempDir()
+	nic := publicNIC()
+	nic.IPList.Data = nil
+
+	stale, err := renderNetplanYAML(nic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := netplanFilePath(dir, nic.MACAddr)
+	if err := os.WriteFile(path, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &fakeRunner{}
+	if _, err := newTestConfigurer(dir, fr).Configure(context.Background(), nic); err != nil {
+		t.Fatalf("Configure() error: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("expected %s to be removed, stat err = %v", path, err)
+	}
+	if len(fr.calls) != 0 {
+		t.Errorf("expected no commands, got %v", fr.calls)
+	}
+}
+
+func TestConfigure_ManagedFalse_KeepsFileWithAddresses(t *testing.T) {
+	dir := t.TempDir()
+	nic := publicNIC()
+
+	managed, err := renderNetplanYAML(nic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := netplanFilePath(dir, nic.MACAddr)
+	if err := os.WriteFile(path, managed, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	off := false
+	nic.Network.Managed = &off
+	fr := &fakeRunner{}
+	if _, err := newTestConfigurer(dir, fr).Configure(context.Background(), nic); err != nil {
+		t.Fatalf("Configure() error: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(managed) {
+		t.Errorf("file with addresses must be kept unchanged (err %v)", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Errorf("expected no commands, got %v", fr.calls)
+	}
+}

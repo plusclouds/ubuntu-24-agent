@@ -74,6 +74,10 @@ type Network struct {
 	DHCPServer     string   `json:"dhcp_server"`
 	DNSNameservers []string `json:"dns_nameservers"`
 	MTU            int      `json:"mtu"`
+	// Managed is the platform's explicit "hands off" switch. Absent (nil)
+	// means managed; false means the agent must leave the NIC as it is,
+	// even when ip_list is not empty.
+	Managed *bool `json:"managed,omitempty"`
 }
 
 // IPEntry is an IP address assignment on a NIC.
