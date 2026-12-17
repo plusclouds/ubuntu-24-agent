@@ -88,3 +88,35 @@ func TestStripDNSCIDR_Empty(t *testing.T) {
 		t.Errorf("stripDNSCIDR(nil) = %v, want empty slice", got)
 	}
 }
+
+func TestUnmanagedReason(t *testing.T) {
+	off, on := false, true
+
+	empty := privateNIC()
+	empty.IPList.Data = nil
+
+	blank := privateNIC()
+	blank.IPList.Data = []isoconfig.IPEntry{{ID: 1, IPAddr: ""}}
+
+	handsOff := privateNIC()
+	handsOff.Network.Managed = &off
+
+	explicitOn := privateNIC()
+	explicitOn.Network.Managed = &on
+
+	cases := map[string]struct {
+		nic  isoconfig.VirtualNetworkCard
+		skip bool
+	}{
+		"addresses known":       {privateNIC(), false},
+		"empty ip_list":         {empty, true},
+		"only blank entries":    {blank, true},
+		"managed=false with ip": {handsOff, true},
+		"managed=true with ip":  {explicitOn, false},
+	}
+	for name, tc := range cases {
+		if got := unmanagedReason(tc.nic) != ""; got != tc.skip {
+			t.Errorf("%s: skip = %v, want %v", name, got, tc.skip)
+		}
+	}
+}

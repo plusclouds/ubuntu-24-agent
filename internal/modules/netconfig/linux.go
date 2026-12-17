@@ -103,6 +103,14 @@ func (c *linuxConfigurer) Configure(ctx context.Context, nic isoconfig.VirtualNe
 		return nil, fmt.Errorf("nic.mac_addr is required")
 	}
 
+	if reason := unmanagedReason(nic); reason != "" {
+		c.logger.Info("netconfig: "+reason, zap.String("mac_addr", nic.MACAddr))
+		if err := c.removeAddresslessFile(nic.MACAddr); err != nil {
+			return nil, err
+		}
+		return unmanagedResult(nic, "", reason), nil
+	}
+
 	rendered, err := renderNetplanYAML(nic)
 	if err != nil {
 		return nil, fmt.Errorf("rendering netplan config: %w", err)
@@ -142,4 +150,38 @@ func (c *linuxConfigurer) Configure(ctx context.Context, nic isoconfig.VirtualNe
 		Addresses: addrs,
 		Message:   fmt.Sprintf("applied static configuration to %s", path),
 	}, nil
+}
+
+// removeAddresslessFile deletes this agent's own netplan file for mac when
+// it carries no addresses. Older agents wrote such a file for NICs whose
+// metadata had an empty ip_list; it only overrides the routes, DNS and MTU
+// the customer set in their own netplan file. A file with addresses is kept:
+// it is a configuration the platform did manage, and dropping it would take
+// the address away on the next boot. Nothing is applied here; netplan picks
+// the change up on the next boot or "netplan apply".
+func (c *linuxConfigurer) removeAddresslessFile(mac string) error {
+	path := netplanFilePath(c.dir, mac)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading existing %q: %w", path, err)
+	}
+
+	var root netplanRoot
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil
+	}
+	for _, eth := range root.Network.Ethernets {
+		if len(eth.Addresses) > 0 {
+			return nil
+		}
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("removing %q: %w", path, err)
+	}
+	c.logger.Info("netconfig: removed address-less netplan file left by an earlier run", zap.String("path", path))
+	return nil
 }

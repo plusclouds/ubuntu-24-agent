@@ -279,6 +279,10 @@ func (c *ifupdownConfigurer) Configure(ctx context.Context, nic isoconfig.Virtua
 	if nic.MACAddr == "" {
 		return nil, fmt.Errorf("nic.mac_addr is required")
 	}
+	if reason := unmanagedReason(nic); reason != "" {
+		c.logger.Info("netconfig: "+reason, zap.String("mac_addr", nic.MACAddr))
+		return unmanagedResult(nic, "", reason), nil
+	}
 	iface, err := c.ifaceByMAC(nic.MACAddr)
 	if err != nil {
 		return nil, err

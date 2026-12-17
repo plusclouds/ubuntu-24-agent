@@ -67,6 +67,34 @@ func buildAddresses(nic isoconfig.VirtualNetworkCard) []string {
 	return addrs
 }
 
+// unmanagedReason returns why the agent must leave nic exactly as the guest
+// OS has it, or "" when the metadata asks for the NIC to be configured.
+//
+// An empty ip_list means the platform does not know the NIC's address,
+// which is the norm on a customer-owned network whose range the platform
+// does not manage. Applying that empty desired state would remove the
+// address the customer set inside the guest (and replace its DNS and
+// gateway) on every boot, so such a NIC is left alone instead.
+func unmanagedReason(nic isoconfig.VirtualNetworkCard) string {
+	if nic.Network.Managed != nil && !*nic.Network.Managed {
+		return "network is marked as not managed in metadata, leaving the adapter as is"
+	}
+	if len(buildAddresses(nic)) == 0 {
+		return "no addresses in metadata, leaving the adapter as is"
+	}
+	return ""
+}
+
+// unmanagedResult is the Result returned for a NIC that is left alone.
+func unmanagedResult(nic isoconfig.VirtualNetworkCard, iface, reason string) *Result {
+	return &Result{
+		MACAddr:   nic.MACAddr,
+		Interface: iface,
+		Addresses: []string{},
+		Message:   reason,
+	}
+}
+
 // stripDNSCIDR removes a CIDR suffix (e.g. "/32") from each DNS nameserver
 // entry — dns_nameservers entries in the metadata are CIDR-suffixed, but
 // nameserver configuration (netplan, Windows DNS client) wants bare

@@ -218,3 +218,26 @@ func TestIfupdownConfigure_InvalidInput_WritesNothing(t *testing.T) {
 		t.Error("interfaces.d created despite invalid input")
 	}
 }
+
+func TestIfupdownConfigure_EmptyIPList_LeavesCustomerStanzaAlone(t *testing.T) {
+	fr := &fakeRunner{}
+	original := "auto ens3\niface ens3 inet static\n    address 192.168.10.5/24\n"
+	c, mainFile, dir := newTestIfupdown(t, fr, original)
+
+	nic := privateNIC()
+	nic.IPList.Data = nil
+
+	if _, err := c.Configure(context.Background(), nic); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Errorf("expected no commands, got %v", fr.calls)
+	}
+	main, _ := os.ReadFile(mainFile)
+	if string(main) != original {
+		t.Errorf("customer stanza changed:\n%s", main)
+	}
+	if _, err := os.Stat(ifupdownFilePath(dir, nic.MACAddr)); !os.IsNotExist(err) {
+		t.Errorf("config file must not be written, stat err = %v", err)
+	}
+}

@@ -43,6 +43,11 @@ func (c *windowsConfigurer) Configure(ctx context.Context, nic isoconfig.Virtual
 		return nil, fmt.Errorf("nic.mac_addr is required")
 	}
 
+	if reason := unmanagedReason(nic); reason != "" {
+		c.logger.Info("netconfig: "+reason, zap.String("mac_addr", nic.MACAddr))
+		return unmanagedResult(nic, "", reason), nil
+	}
+
 	queryScript := fmt.Sprintf(`
 $ErrorActionPreference = "Stop"
 $adapter = Get-NetAdapter | Where-Object { ($_.MacAddress -replace '-',':') -ieq "%s" }

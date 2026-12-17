@@ -189,3 +189,34 @@ func TestSplitCIDR(t *testing.T) {
 		t.Errorf("splitCIDR(non-CIDR) should return empty ip, got %q", ip)
 	}
 }
+
+func TestConfigure_EmptyIPList_RunsNoPowerShell(t *testing.T) {
+	nic := privateNIC()
+	nic.IPList.Data = nil
+
+	fr := &fakeRunner{}
+	result, err := New(fr, zap.NewNop()).Configure(context.Background(), nic)
+	if err != nil {
+		t.Fatalf("Configure() error: %v", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("expected no PowerShell calls (the customer's manual IP must survive), got %d", len(fr.calls))
+	}
+	if !strings.Contains(result.Message, "no addresses in metadata") {
+		t.Errorf("Message = %q", result.Message)
+	}
+}
+
+func TestConfigure_ManagedFalse_RunsNoPowerShell(t *testing.T) {
+	nic := privateNIC()
+	off := false
+	nic.Network.Managed = &off
+
+	fr := &fakeRunner{}
+	if _, err := New(fr, zap.NewNop()).Configure(context.Background(), nic); err != nil {
+		t.Fatalf("Configure() error: %v", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("expected no PowerShell calls, got %d", len(fr.calls))
+	}
+}
